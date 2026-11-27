@@ -2,11 +2,27 @@
 
 `duckgpu` is a native C++ extension for DuckDB 2.0.1 that transparently offloads large-scale filtering, multi-aggregate `GROUP BY` (`SUM`, `COUNT(*)`, `AVG`, `MIN`, `MAX`), and `INNER HASH JOIN` operators to the GPU using embedded SPIR-V Vulkan 1.2 compute shaders.
 
-It ships as a single `.duckdb_extension` binary with zero external shader-file dependencies at runtime and runs on standard Vulkan 1.2 GPUs, including mobile hardware on Android Termux (Qualcomm Adreno 840 + Mesa Turnip).
+It ships as a single `.duckdb_extension` binary with zero external shader-file dependencies at runtime and is designed, tuned, and verified natively on mobile ARM64 hardware using Android Termux.
 
 ---
 
-## 1. Core Architecture
+## 1. Reference Hardware & Termux Test Environment
+
+All kernel tuning, memory-pool sizing, optimizer thresholds, and CPU-vs-GPU benchmarks in this repository were developed and validated directly on a **Samsung Galaxy S26 Ultra** running **Termux** (native ARM64 Android userspace, no desktop cross-compilation required).
+
+* **Target Device**: Samsung Galaxy S26 Ultra
+* **SoC**: Qualcomm Snapdragon 8 Elite Gen 5 for Galaxy (3nm, ARM64)
+* **Reference CPU Baseline**: Octa-core ARM64 (`2× Oryon V3 Phoenix L @ 4.74 GHz` + `6× Oryon V3 Phoenix M @ 3.63 GHz`)
+  * All speedup figures (`Speedup`) are measured against DuckDB 2.0.1's multi-threaded CPU execution engine running natively on this 8-core Oryon V3 CPU.
+* **GPU & Driver Stack**: Qualcomm Adreno 840 GPU accessed via Mesa Turnip (Vulkan 1.2)
+  * Shared memory budgets for hash-table kernels (`22 KB – 32 KB` per workgroup) and subgroup operations (`gl_NumSubgroups == 1` fast path) are specifically calibrated for Adreno 840 hardware limits.
+  * Because Turnip/mobile Vulkan lacks native FP64 (`shaderFloat64`), 64-bit `DOUBLE` aggregations use a custom 3-limb **TF72 (72-bit)** software floating-point accumulator.
+* **Unified Memory Architecture**: Leverages the mobile SoC's shared LPDDR5X memory (`HostIO` / `ScratchWC` buffers) to minimize host-to-device copy latency once tables are pinned via `duckgpu_pin()`.
+* **Runtime & Build Environment**: Android **Termux** (native `clang++`, `cmake`, `ninja`, `glslangValidator`, `python3`) compiling both DuckDB 2.0.1 and `duckgpu.duckdb_extension` on-device.
+
+---
+
+## 2. Core Architecture
 
 * **Embedded SPIR-V Pipeline (`scripts/spv_embed.py` → `src/include/duckgpu_shaders.hpp`)**
   * All GLSL compute shaders (`.comp`) are compiled to SPIR-V 1.2 via `glslangValidator` and embedded directly as C++17 `constexpr` arrays.
@@ -16,11 +32,11 @@ It ships as a single `.duckdb_extension` binary with zero external shader-file d
   * **Scratch Buffer Reuse**: Intermediate partitioning and output buffers are pooled by name and can be released on demand via `CALL duckgpu_clear_scratch();`.
 * **Transparent Query Rewriting (`OptimizerExtension`)**
   * `duckgpu_optimizer.cpp` inspects DuckDB's logical plan and automatically rewrites eligible operators into GPU table functions without modifying standard SQL.
-  * Falls back cleanly to DuckDB's CPU execution engine when thresholds are not met or when `SET duckgpu_enabled = false;` is active.
+  * Falls back cleanly to DuckDB's multi-threaded CPU execution engine when thresholds are not met or when `SET duckgpu_enabled = false;` is active.
 
 ---
 
-## 2. OptimizerExtension Auto-Offloading Rules
+## 3. OptimizerExtension Auto-Offloading Rules
 
 | Operator | Target SQL Pattern | Minimum Rows / Conditions | Target Table Function |
 |---|---|---|---|
@@ -34,7 +50,7 @@ It ships as a single `.duckdb_extension` binary with zero external shader-file d
 
 ---
 
-## 3. SPIR-V Compute Shaders
+## 4. SPIR-V Compute Shaders
 
 | Kernel (`KernelId`) | Shader Source | Shared Memory / Design Highlights |
 |---|---|---|
@@ -51,9 +67,10 @@ It ships as a single `.duckdb_extension` binary with zero external shader-file d
 
 ---
 
-## 4. Benchmarks (5-Aggregate `GROUP BY`)
+## 5. Benchmarks (5-Aggregate `GROUP BY`)
 
-* **Environment**: Android Termux (ARM64) · Qualcomm Adreno 840 (Mesa Turnip Vulkan 1.2) · DuckDB 2.0.1
+* **Device**: Samsung Galaxy S26 Ultra (Snapdragon 8 Elite Gen 5 for Galaxy · Octa-core Oryon V3 CPU · Adreno 840 GPU)
+* **Environment**: Android Termux (ARM64) · Mesa Turnip Vulkan 1.2 · DuckDB 2.0.1
 * **Query**: `SELECT k, MIN(v), MAX(v), AVG(v), SUM(v), COUNT(*) FROM t_bench GROUP BY k` (`20,000` groups)
 * **Methodology**: `test/bench_groupby_multi.py` (1 warmup + median of 3 runs, pinned table)
 
@@ -68,7 +85,7 @@ It ships as a single `.duckdb_extension` binary with zero external shader-file d
 
 ---
 
-## 5. Build & Install
+## 6. Build & Install (Termux)
 
 ```bash
 # 1. Compile shaders and regenerate embedded C++ header (when modifying .comp files)
@@ -79,5 +96,59 @@ python3 scripts/spv_embed.py --shaders-dir shaders --output src/include/duckgpu_
 cd ~/duckdb
 ninja -C build/release duckgpu_loadable_extension
 build/duckdb -unsigned -c "FORCE INSTALL 'build/release/extension/duckgpu/duckgpu.duckdb_extension';"
+```
 
-MIT License. See LICENSE for details.
+---
+
+## 7. Usage
+
+```sql
+LOAD duckgpu;
+
+-- 1. Create a table and pin columns to GPU-accessible memory
+CREATE TABLE sales AS
+SELECT
+    (i % 20000)::UINTEGER AS store_id,
+    (((i % 4096) - 2048) * 0.25)::FLOAT AS amount
+FROM range(5000000) t(i);
+
+CALL duckgpu_pin('sales');
+
+-- 2. Run standard SQL (automatically rewritten to duckgpu_groupby_multi)
+SELECT
+    store_id,
+    MIN(amount), MAX(amount), AVG(amount), SUM(amount), COUNT(*)
+FROM sales
+GROUP BY store_id;
+
+-- 3. Inspect last GPU execution statistics
+SELECT operator, strategy, input_rows, output_rows, gpu_ms, total_ms
+FROM duckgpu_last_stats();
+
+-- 4. Configuration options
+SET duckgpu_enabled = true;            -- Toggle automatic GPU offloading
+SET duckgpu_auto_stream = true;        -- Toggle streaming for unpinned tables
+SET duckgpu_stream_min_rows = 1000000; -- Row threshold for auto-streaming
+
+-- 5. Release GPU resources
+CALL duckgpu_clear_scratch();
+CALL duckgpu_unpin('sales');
+```
+
+---
+
+## 8. Testing & Benchmarking
+
+```bash
+# Full regression suite (8 scenarios: Pinned Filter/GroupBy/Join, 32/64-bit 5-Agg, Auto Stream, NULL+SelVec, stream_min_rows)
+~/duckgpu-ext/test/run_regression.sh ~/duckdb/build/duckdb
+
+# 5-aggregate GPU vs CPU benchmark
+python3 ~/duckgpu-ext/test/bench_groupby_multi.py ~/duckdb/build/duckdb
+```
+
+---
+
+## 9. License
+
+MIT License. See [LICENSE](LICENSE) for details.
