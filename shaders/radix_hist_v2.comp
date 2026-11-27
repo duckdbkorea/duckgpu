@@ -1,0 +1,70 @@
+// radix_hist_v2.comp
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputKeys {
+    uvec4 keys[];
+};
+
+layout(std430, binding = 1) writeonly buffer WgHist {
+    uint wg_hist[]; // [wg_id * 64 + bin]
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_elements;
+    uint elems_per_wg;
+} pc;
+
+shared uint s_hist[64];
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+uint hash_bin(uint raw_k) {
+    return hash_u32(raw_k) >> 26u; // 상위 6비트 -> 64개 파티션
+}
+
+void main() {
+    uint wg_id = gl_WorkGroupID.x;
+    uint lid   = gl_LocalInvocationID.x;
+
+    if (lid < 64u) s_hist[lid] = 0u;
+    barrier();
+
+    uint start = wg_id * pc.elems_per_wg;
+    uint end   = min(pc.num_elements, start + pc.elems_per_wg);
+
+    if (start < end) {
+        uint v_start = start >> 2u;
+        uint v_end   = end >> 2u;
+
+        for (uint vi = v_start + lid; vi < v_end; vi += 256u) {
+            uvec4 ks = keys[vi];
+            atomicAdd(s_hist[hash_bin(ks.x)], 1u);
+            atomicAdd(s_hist[hash_bin(ks.y)], 1u);
+            atomicAdd(s_hist[hash_bin(ks.z)], 1u);
+            atomicAdd(s_hist[hash_bin(ks.w)], 1u);
+        }
+
+        if (lid == 0u && end == pc.num_elements && (end & 3u) != 0u) {
+            uint rem = end & 3u;
+            uvec4 ks = keys[v_end];
+            if (rem >= 1u) atomicAdd(s_hist[hash_bin(ks.x)], 1u);
+            if (rem >= 2u) atomicAdd(s_hist[hash_bin(ks.y)], 1u);
+            if (rem >= 3u) atomicAdd(s_hist[hash_bin(ks.z)], 1u);
+        }
+    }
+
+    barrier();
+    if (lid < 64u) {
+        wg_hist[wg_id * 64u + lid] = s_hist[lid];
+    }
+}
+

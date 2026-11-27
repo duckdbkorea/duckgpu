@@ -1,0 +1,296 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GroupByOutW {
+    uint  key_lo;
+    uint  key_hi;
+    uint  cnt;
+    uint  _pad0;
+    float sum_hi;
+    float sum_mid;
+    float sum_lo;
+    float _pad1;
+};
+
+layout(std430, binding = 0) readonly buffer PairsIn {
+    uvec4 pairs[];
+};
+
+layout(std430, binding = 1) readonly buffer BinOffIn {
+    uint bin_off[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutGroups {
+    GroupByOutW out_groups[];
+};
+
+layout(std430, binding = 3) buffer OutCount {
+    uint out_cnt[]; // [0]=groups, [1]=overflows
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_subs;
+    uint sub_mask;
+    uint val_mode; // 0: F32, 1: F64
+} pc;
+
+const uint HT_CAP  = 1024u;
+const uint HT_MASK = 1023u;
+
+const uint64_t ABS_MASK  = (uint64_t(0x7FFFFFFFu) << 32) | uint64_t(0xFFFFFFFFu);
+const uint64_t MANT_MASK = (uint64_t(0x000FFFFFu) << 32) | uint64_t(0xFFFFFFFFu);
+
+// 총 Shared Memory: 7 x 4 KB = 28 KB (s_cnt == 0 이 EMPTY 마커 겸용)
+shared uint  s_klo[HT_CAP];
+shared uint  s_khi[HT_CAP];
+shared uint  s_cnt[HT_CAP];
+shared float s_sum0[HT_CAP];
+shared float s_sum1[HT_CAP];
+shared float s_sum2[HT_CAP];
+shared uint  s_owner[HT_CAP];
+shared uint  s_flag;
+shared uint  s_winner;
+shared uint  s_overflow;
+
+uint64_t hash64(uint64_t x) {
+    x ^= x >> 30;
+    x *= (uint64_t(0xbf58476du) << 32) | uint64_t(0x1ce4e5b9u);
+    x ^= x >> 27;
+    x *= (uint64_t(0x94d049bbu) << 32) | uint64_t(0x133111ebu);
+    x ^= x >> 31;
+    return x;
+}
+
+void tf_accum_f(inout float r0, inout float r1, inout float r2, float x) {
+    precise float s0 = r0 + x;
+    precise float v0 = s0 - r0;
+    precise float e0 = (r0 - (s0 - v0)) + (x - v0);
+
+    precise float s1 = r1 + e0;
+    precise float v1 = s1 - r1;
+    precise float e1 = (r1 - (s1 - v1)) + (e0 - v1);
+
+    precise float s2 = r2 + e1;
+
+    precise float t1 = s1 + s2;
+    precise float w1 = t1 - s1;
+    precise float u2 = (s1 - (t1 - w1)) + (s2 - w1);
+
+    precise float t0 = s0 + t1;
+    precise float w0 = t0 - s0;
+    precise float u1 = (s0 - (t0 - w0)) + (t1 - w0);
+
+    precise float f1 = u1 + u2;
+    precise float wf = f1 - u1;
+    precise float f2 = (u1 - (f1 - wf)) + (u2 - wf);
+
+    r0 = t0; r1 = f1; r2 = f2;
+}
+
+// 3-limb 단일 정규화 DOUBLE 누적 (기존 66-op -> 34-op, 72-bit 무손실 유지)
+void tf_add_f64(inout float r0, inout float r1, inout float r2,
+                float d0, float d1, float d2) {
+    precise float s0  = r0 + d0;
+    precise float v0  = s0 - r0;
+    precise float e0  = (r0 - (s0 - v0)) + (d0 - v0);
+
+    precise float s1a = r1 + e0;
+    precise float v1a = s1a - r1;
+    precise float e1a = (r1 - (s1a - v1a)) + (e0 - v1a);
+
+    precise float s1  = s1a + d1;
+    precise float v1b = s1 - s1a;
+    precise float e1b = (s1a - (s1 - v1b)) + (d1 - v1b);
+
+    precise float s2  = ((r2 + e1a) + e1b) + d2;
+
+    precise float t1  = s1 + s2;
+    precise float w1  = t1 - s1;
+    precise float u2  = (s1 - (t1 - w1)) + (s2 - w1);
+
+    precise float t0  = s0 + t1;
+    precise float w0  = t0 - s0;
+    precise float u1  = (s0 - (t0 - w0)) + (t1 - w0);
+
+    precise float f1  = u1 + u2;
+    precise float wf  = f1 - u1;
+    precise float f2  = (u1 - (f1 - wf)) + (u2 - wf);
+
+    r0 = t0; r1 = f1; r2 = f2;
+}
+
+void f64_decode(uint64_t bits, out float d_hi, out float d_mid, out float d_lo) {
+    uint64_t abs_bits = bits & ABS_MASK;
+    if (abs_bits == uint64_t(0)) { d_hi = 0.0; d_mid = 0.0; d_lo = 0.0; return; }
+    uint sign_bit = uint(bits >> 63);
+    int raw_exp = int((abs_bits >> 52) & uint64_t(0x7FFu));
+    if (raw_exp == 0 || raw_exp == 0x7FF) { d_hi = 0.0; d_mid = 0.0; d_lo = 0.0; return; }
+    int exp = raw_exp - 1023;
+    if (exp < -126 || exp > 127) { d_hi = 0.0; d_mid = 0.0; d_lo = 0.0; return; }
+    uint64_t M = (uint64_t(1) << 52) | (abs_bits & MANT_MASK);
+    uint m_hi = uint(M >> 29);
+    d_hi = uintBitsToFloat((sign_bit << 31) | (uint(exp + 127) << 23) | (m_hi & 0x7FFFFFu));
+    if (exp >= -74) {
+        float sgn = (sign_bit != 0u) ? -1.0 : 1.0;
+        uint m_mid = uint((M >> 5) & uint64_t(0xFFFFFFu));
+        uint m_lo  = uint(M & uint64_t(0x1Fu));
+        d_mid = sgn * float(m_mid) * uintBitsToFloat(uint(exp + 80) << 23);
+        d_lo  = sgn * float(m_lo)  * uintBitsToFloat(uint(exp + 75) << 23);
+    } else {
+        d_mid = 0.0; d_lo = 0.0;
+    }
+}
+
+// Adreno 840(gl_NumSubgroups == 1)에서 1사이클 subgroupAny, 32레인 GPU에서도 안전 동작
+bool wg_any(bool cond) {
+    bool sg = subgroupAny(cond);
+    if (gl_NumSubgroups == 1u) return sg;
+    if (gl_LocalInvocationID.x == 0u) s_flag = 0u;
+    barrier();
+    if (sg && subgroupElect()) atomicExchange(s_flag, 1u);
+    barrier();
+    bool res = (s_flag != 0u);
+    barrier();
+    return res;
+}
+
+void main() {
+    uint lid    = gl_LocalInvocationID.x;
+    uint bin_id = gl_WorkGroupID.x / pc.num_subs;
+    uint sub_id = gl_WorkGroupID.x - bin_id * pc.num_subs;
+
+    for (uint s = lid; s < HT_CAP; s += 64u) {
+        s_cnt[s] = 0u;
+    }
+    if (lid == 0u) s_overflow = 0u;
+    barrier();
+
+    uint start = bin_off[bin_id];
+    uint end   = bin_off[bin_id + 1u];
+
+    for (uint base = start; base < end; base += 64u) {
+        uint idx    = base + lid;
+        bool is_active = (idx < end);
+        uint klo = 0u, khi = 0u;
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0;
+        uint slot  = 0u;
+        bool found = false;
+
+        // 1) 무락(Lock-Free) 읽기 전용 프로브 (전체 행의 99%+ 가 여기서 원자 연산 없이 통과)
+        if (is_active) {
+            uvec4 p = pairs[idx];
+            uint64_t k = (uint64_t(p.y) << 32) | uint64_t(p.x);
+            uint64_t h = hash64(k);
+            if ((uint(h >> 6) & pc.sub_mask) != sub_id) {
+                is_active = false;
+            } else {
+                klo = p.x;
+                khi = p.y;
+                if (pc.val_mode == 0u) {
+                    d0 = uintBitsToFloat(p.z);
+                } else {
+                    f64_decode((uint64_t(p.w) << 32) | uint64_t(p.z), d0, d1, d2);
+                }
+                uint s = uint(h >> 16) & HT_MASK;
+                for (uint pr = 0u; pr < HT_CAP; ++pr) {
+                    uint c = s_cnt[s];
+                    if (c == 0u) {
+                        slot = s;
+                        break;
+                    }
+                    if (s_klo[s] == klo && s_khi[s] == khi) {
+                        slot  = s;
+                        found = true;
+                        break;
+                    }
+                    s = (s + 1u) & HT_MASK;
+                }
+            }
+        }
+
+        // 2) 희소 신규 키 삽입 경로 (WG당 최대 1,024회만 실행, 스핀락 0회)
+        while (wg_any(is_active && !found)) {
+            if (lid == 0u) s_winner = 64u;
+            barrier();
+            if (is_active && !found) atomicMin(s_winner, lid);
+            barrier();
+            uint w = s_winner;
+            if (w >= 64u) break;
+            if (lid == w) {
+                uint s = slot;
+                bool done_ins = false;
+                for (uint pr = 0u; pr < HT_CAP; ++pr) {
+                    uint c = s_cnt[s];
+                    if (c == 0u) {
+                        s_klo[s]  = klo;
+                        s_khi[s]  = khi;
+                        s_cnt[s]  = 1u;
+                        s_sum0[s] = d0;
+                        s_sum1[s] = d1;
+                        s_sum2[s] = d2;
+                        done_ins  = true;
+                        break;
+                    }
+                    if (s_klo[s] == klo && s_khi[s] == khi) {
+                        float r0 = s_sum0[s], r1 = s_sum1[s], r2 = s_sum2[s];
+                        if (pc.val_mode == 0u) tf_accum_f(r0, r1, r2, d0);
+                        else                   tf_add_f64(r0, r1, r2, d0, d1, d2);
+                        s_sum0[s] = r0; s_sum1[s] = r1; s_sum2[s] = r2;
+                        s_cnt[s]  = c + 1u;
+                        done_ins  = true;
+                        break;
+                    }
+                    s = (s + 1u) & HT_MASK;
+                }
+                if (!done_ins) s_overflow += 1u;
+                found  = true;
+                is_active = false; // 이미 누적 완료
+            }
+            barrier();
+        }
+
+        // 3) 병렬 비스핀락 누적: 비상충 슬롯은 1패스에 전부 동시 갱신
+        bool pending = is_active;
+        while (wg_any(pending)) {
+            if (pending) {
+                atomicExchange(s_owner[slot], lid);
+            }
+            barrier();
+            if (pending && s_owner[slot] == lid) {
+                float r0 = s_sum0[slot];
+                float r1 = s_sum1[slot];
+                float r2 = s_sum2[slot];
+                if (pc.val_mode == 0u) {
+                    tf_accum_f(r0, r1, r2, d0);
+                } else {
+                    tf_add_f64(r0, r1, r2, d0, d1, d2);
+                }
+                s_sum0[slot] = r0;
+                s_sum1[slot] = r1;
+                s_sum2[slot] = r2;
+                s_cnt[slot] += 1u;
+                pending = false;
+            }
+            barrier();
+        }
+    }
+
+    if (lid == 0u && s_overflow != 0u) {
+        atomicAdd(out_cnt[1], s_overflow);
+    }
+
+    for (uint s = lid; s < HT_CAP; s += 64u) {
+        uint c = s_cnt[s];
+        if (c > 0u) {
+            uint idx = atomicAdd(out_cnt[0], 1u);
+            out_groups[idx] = GroupByOutW(
+                s_klo[s], s_khi[s], c, 0u,
+                s_sum0[s], s_sum1[s], s_sum2[s], 0.0
+            );
+        }
+    }
+}

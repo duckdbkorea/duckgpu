@@ -1,0 +1,60 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputKeys {
+    uint raw_keys[];
+};
+
+layout(std430, binding = 1) writeonly buffer WgHist {
+    uint wg_hist[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_elements;
+    uint elems_per_wg;
+    uint key_mode; // 0: U32, 1: I32, 2: I64
+} pc;
+
+shared uint s_hist[64];
+
+uint64_t hash_u64(uint64_t x) {
+    x ^= x >> 30u;
+    x *= (uint64_t(0xbf58476du) << 32) | uint64_t(0x1ce4e5b9u);
+    x ^= x >> 27u;
+    x *= (uint64_t(0x94d049bbu) << 32) | uint64_t(0x133111ebu);
+    x ^= x >> 31u;
+    return x;
+}
+
+uint64_t load_key(uint idx) {
+    if (pc.key_mode == 0u) return uint64_t(raw_keys[idx]);
+    if (pc.key_mode == 1u) return uint64_t(int64_t(int(raw_keys[idx])));
+    uint lo = raw_keys[idx * 2u];
+    uint hi = raw_keys[idx * 2u + 1u];
+    return (uint64_t(hi) << 32) | uint64_t(lo);
+}
+
+void main() {
+    uint wg_id = gl_WorkGroupID.x;
+    uint lid   = gl_LocalInvocationID.x;
+
+    if (lid < 64u) {
+        s_hist[lid] = 0u;
+    }
+    barrier();
+
+    uint start = wg_id * pc.elems_per_wg;
+    uint end   = min(start + pc.elems_per_wg, pc.num_elements);
+
+    for (uint i = start + lid; i < end; i += 256u) {
+        uint b = uint(hash_u64(load_key(i))) & 63u;
+        atomicAdd(s_hist[b], 1u);
+    }
+    barrier();
+
+    if (lid < 64u) {
+        wg_hist[wg_id * 64u + lid] = s_hist[lid];
+    }
+}

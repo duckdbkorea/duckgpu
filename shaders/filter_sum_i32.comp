@@ -1,0 +1,113 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputVals {
+    ivec4 vals[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutSums {
+    int64_t out_sums[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutCounts {
+    uint out_counts[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_elements;
+    int  threshold;
+    uint op_code;     // 0:gt, 1:ge, 2:lt, 3:le, 4:eq
+    uint is_unsigned; // 0: INT32, 1: UINT32
+} pc;
+
+shared int64_t s_sum[256];
+shared uint    s_cnt[256];
+
+bool cmp_i32(int x) {
+    if (pc.op_code == 0u) return x >  pc.threshold;
+    if (pc.op_code == 1u) return x >= pc.threshold;
+    if (pc.op_code == 2u) return x <  pc.threshold;
+    if (pc.op_code == 3u) return x <= pc.threshold;
+    return x == pc.threshold;
+}
+
+bool cmp_u32(uint x, uint t) {
+    if (pc.op_code == 0u) return x >  t;
+    if (pc.op_code == 1u) return x >= t;
+    if (pc.op_code == 2u) return x <  t;
+    if (pc.op_code == 3u) return x <= t;
+    return x == t;
+}
+
+void acc_one(int x, inout int64_t sum, inout uint cnt) {
+    if (pc.is_unsigned == 0u) {
+        if (cmp_i32(x)) { sum += int64_t(x); cnt += 1u; }
+    } else {
+        uint u = uint(x);
+        if (cmp_u32(u, uint(pc.threshold))) { sum += int64_t(uint64_t(u)); cnt += 1u; }
+    }
+}
+
+#define ACC_IVEC4(v) do { \
+    acc_one((v).x, acc_sum, acc_cnt); \
+    acc_one((v).y, acc_sum, acc_cnt); \
+    acc_one((v).z, acc_sum, acc_cnt); \
+    acc_one((v).w, acc_sum, acc_cnt); \
+} while (false)
+
+void main() {
+    uint gid    = gl_GlobalInvocationID.x;
+    uint lid    = gl_LocalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+    uint num_vec4 = pc.num_elements >> 2u;
+    uint stride4  = stride * 4u;
+
+    int64_t acc_sum = int64_t(0);
+    uint    acc_cnt = 0u;
+
+    uint i = gid;
+    for (; i + stride * 3u < num_vec4; i += stride4) {
+        ivec4 v0 = vals[i];
+        ivec4 v1 = vals[i + stride];
+        ivec4 v2 = vals[i + stride * 2u];
+        ivec4 v3 = vals[i + stride * 3u];
+        ACC_IVEC4(v0);
+        ACC_IVEC4(v1);
+        ACC_IVEC4(v2);
+        ACC_IVEC4(v3);
+    }
+    for (; i < num_vec4; i += stride) {
+        ivec4 v = vals[i];
+        ACC_IVEC4(v);
+    }
+
+    if (gid == 0u) {
+        uint rem = pc.num_elements & 3u;
+        if (rem > 0u) {
+            ivec4 v = vals[num_vec4];
+            if (rem >= 1u) acc_one(v.x, acc_sum, acc_cnt);
+            if (rem >= 2u) acc_one(v.y, acc_sum, acc_cnt);
+            if (rem >= 3u) acc_one(v.z, acc_sum, acc_cnt);
+        }
+    }
+
+    s_sum[lid] = acc_sum;
+    s_cnt[lid] = acc_cnt;
+    barrier();
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        if (lid < offset) {
+            s_sum[lid] += s_sum[lid + offset];
+            s_cnt[lid] += s_cnt[lid + offset];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        out_sums[gl_WorkGroupID.x]   = s_sum[0];
+        out_counts[gl_WorkGroupID.x] = s_cnt[0];
+    }
+}

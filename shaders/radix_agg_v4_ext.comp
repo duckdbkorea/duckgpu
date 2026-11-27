@@ -1,0 +1,185 @@
+// radix_agg_v4_ext.comp — 1024-slot (24 KB Shared) SUM + COUNT + FloatFlip MIN/MAX
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct OutSlotExt {
+    uint  key;
+    uint  cnt;
+    uint  sum_lo;
+    uint  sum_hi;
+    float min_val;
+    float max_val;
+};
+
+layout(std430, binding = 0) readonly buffer PartitionedPairs {
+    uvec2 pairs[];
+};
+
+layout(std430, binding = 1) readonly buffer BinOffsets {
+    uint bin_offsets[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutGroups {
+    OutSlotExt out_groups[];
+};
+
+layout(std430, binding = 3) buffer OutCounter {
+    uint out_counter[]; // [0]: 총 그룹 수, [1]: 오버플로 카운터
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_subs; // 2의 거듭제곱 (1, 2, 4, 8)
+    uint sub_mask; // num_subs - 1
+} pc;
+
+const uint  LOCAL_SLOTS = 1024u;
+const uint  LOCAL_MASK  = LOCAL_SLOTS - 1u; // 0x3FF (하위 10비트)
+const float FIXED_SCALE = 4096.0;
+
+// 총 24,576 bytes (24.00 KB) SoA
+shared uint s_key[LOCAL_SLOTS]; // 0 = empty, else raw_key + 1
+shared uint s_cnt[LOCAL_SLOTS];
+shared uint s_lo[LOCAL_SLOTS];
+shared uint s_hi[LOCAL_SLOTS];
+shared uint s_min[LOCAL_SLOTS]; // FloatFlip ordered uint
+shared uint s_max[LOCAL_SLOTS]; // FloatFlip ordered uint
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+uint floatToOrderedUint(uint u) {
+    uint mask = uint(-int(u >> 31u)) | 0x80000000u;
+    return u ^ mask;
+}
+
+float orderedUintToFloat(uint u) {
+    uint mask = ((u >> 31u) - 1u) | 0x80000000u;
+    return uintBitsToFloat(u ^ mask);
+}
+
+void addFixed64Shared(uint slot, uint lo, uint hi) {
+    uint old_lo = atomicAdd(s_lo[slot], lo);
+    uint carry = ((old_lo + lo) < old_lo) ? 1u : 0u;
+    uint total_hi = hi + carry;
+    if (total_hi != 0u) {
+        atomicAdd(s_hi[slot], total_hi);
+    }
+}
+
+void insertShared(uint raw_k, uint val_bits, uint h) {
+    uint ek = raw_k + 1u;
+    float val = uintBitsToFloat(val_bits);
+    uint64_t bits = uint64_t(int64_t(round(val * FIXED_SCALE)));
+    uint lo  = uint(bits);
+    uint hi  = uint(bits >> 32u);
+    uint ord = floatToOrderedUint(val_bits);
+
+    // 하위 10비트 사용 (Pass 1 상위 6비트, 서브 필터 11..13비트와 독립)
+    uint slot = h & LOCAL_MASK;
+    for (uint p = 0u; p < LOCAL_SLOTS; ++p) {
+        uint cur = s_key[slot];
+        if (cur == ek) {
+            addFixed64Shared(slot, lo, hi);
+            atomicAdd(s_cnt[slot], 1u);
+            atomicMin(s_min[slot], ord);
+            atomicMax(s_max[slot], ord);
+            return;
+        }
+        if (cur == 0u) {
+            uint prev = atomicCompSwap(s_key[slot], 0u, ek);
+            if (prev == 0u || prev == ek) {
+                addFixed64Shared(slot, lo, hi);
+                atomicAdd(s_cnt[slot], 1u);
+                atomicMin(s_min[slot], ord);
+                atomicMax(s_max[slot], ord);
+                return;
+            }
+        }
+        slot = (slot + 1u) & LOCAL_MASK;
+    }
+    atomicAdd(out_counter[1], 1u);
+}
+
+void main() {
+    uint b   = gl_WorkGroupID.x / pc.num_subs;
+    uint sub = gl_WorkGroupID.x & pc.sub_mask;
+    uint lid = gl_LocalInvocationID.x;
+
+    // 1. 24 KB 로컬 Shared HT 초기화 (4회 반복)
+    for (uint s = lid; s < LOCAL_SLOTS; s += 256u) {
+        s_key[s] = 0u;
+        s_cnt[s] = 0u;
+        s_lo[s]  = 0u;
+        s_hi[s]  = 0u;
+        s_min[s] = 0xFFFFFFFFu;
+        s_max[s] = 0u;
+    }
+    barrier();
+
+    // 2. 파티션 b 스캔 및 집계
+    uint start = bin_offsets[b];
+    uint end   = bin_offsets[b + 1u];
+    uint i     = start + lid;
+
+    if (pc.sub_mask == 0u) {
+        for (; i + 256u < end; i += 512u) {
+            uvec2 p0 = pairs[i];
+            uvec2 p1 = pairs[i + 256u];
+            insertShared(p0.x, p0.y, hash_u32(p0.x));
+            insertShared(p1.x, p1.y, hash_u32(p1.x));
+        }
+        if (i < end) {
+            uvec2 p = pairs[i];
+            insertShared(p.x, p.y, hash_u32(p.x));
+        }
+    } else {
+        for (; i + 768u < end; i += 1024u) {
+            uvec2 p0 = pairs[i];
+            uvec2 p1 = pairs[i + 256u];
+            uvec2 p2 = pairs[i + 512u];
+            uvec2 p3 = pairs[i + 768u];
+
+            uint h0 = hash_u32(p0.x);
+            if (((h0 >> 11u) & pc.sub_mask) == sub) insertShared(p0.x, p0.y, h0);
+
+            uint h1 = hash_u32(p1.x);
+            if (((h1 >> 11u) & pc.sub_mask) == sub) insertShared(p1.x, p1.y, h1);
+
+            uint h2 = hash_u32(p2.x);
+            if (((h2 >> 11u) & pc.sub_mask) == sub) insertShared(p2.x, p2.y, h2);
+
+            uint h3 = hash_u32(p3.x);
+            if (((h3 >> 11u) & pc.sub_mask) == sub) insertShared(p3.x, p3.y, h3);
+        }
+        for (; i < end; i += 256u) {
+            uvec2 p = pairs[i];
+            uint h = hash_u32(p.x);
+            if (((h >> 11u) & pc.sub_mask) == sub) insertShared(p.x, p.y, h);
+        }
+    }
+    barrier();
+
+    // 3. 밀집 출력 배열 기록 (직접 atomicAdd)
+    for (uint s = lid; s < LOCAL_SLOTS; s += 256u) {
+        uint ek = s_key[s];
+        if (ek != 0u) {
+            uint idx = atomicAdd(out_counter[0], 1u);
+            out_groups[idx] = OutSlotExt(
+                ek - 1u,
+                s_cnt[s],
+                s_lo[s],
+                s_hi[s],
+                orderedUintToFloat(s_min[s]),
+                orderedUintToFloat(s_max[s])
+            );
+        }
+    }
+}

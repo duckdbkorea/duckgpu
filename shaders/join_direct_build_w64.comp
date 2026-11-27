@@ -1,0 +1,82 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct HTEntryW {
+    uint state; // 0=empty, 1=claiming, 2=ready
+    uint _pad0;
+    uint key_lo;
+    uint key_hi;
+    uint val_lo;
+    uint val_hi;
+    uint _pad1;
+    uint _pad2;
+};
+
+layout(std430, binding = 0) readonly buffer DimKeys {
+    uint dim_keys[];
+};
+
+layout(std430, binding = 1) readonly buffer DimVals {
+    uint dim_vals[];
+};
+
+layout(std430, binding = 2) coherent buffer GlobalHT {
+    HTEntryW g_ht[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_dim;
+    uint ht_mask;
+    uint key_mode; // 0: U32, 1: I32, 2: I64
+    uint val_mode; // 0: F32, 1: F64
+} pc;
+
+uint64_t hash64(uint64_t x) {
+    x ^= x >> 30;
+    x *= (uint64_t(0xbf58476du) << 32) | uint64_t(0x1ce4e5b9u);
+    x ^= x >> 27;
+    x *= (uint64_t(0x94d049bbu) << 32) | uint64_t(0x133111ebu);
+    x ^= x >> 31;
+    return x;
+}
+
+void main() {
+    uint gid    = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+    for (uint i = gid; i < pc.num_dim; i += stride) {
+        uint64_t k;
+        if (pc.key_mode == 0u) {
+            k = uint64_t(dim_keys[i]);
+        } else if (pc.key_mode == 1u) {
+            k = uint64_t(int64_t(int(dim_keys[i])));
+        } else {
+            k = (uint64_t(dim_keys[i * 2u + 1u]) << 32) | uint64_t(dim_keys[i * 2u]);
+        }
+        uint klo = uint(k & uint64_t(0xFFFFFFFFu));
+        uint khi = uint(k >> 32);
+        uint vlo = (pc.val_mode == 0u) ? dim_vals[i] : dim_vals[i * 2u];
+        uint vhi = (pc.val_mode == 0u) ? 0u          : dim_vals[i * 2u + 1u];
+
+        uint slot   = uint(hash64(k)) & pc.ht_mask;
+        uint probes = 0u;
+        bool done   = false;
+        while (!done && probes <= pc.ht_mask) {
+            uint st = atomicCompSwap(g_ht[slot].state, 0u, 1u);
+            if (st == 0u) {
+                g_ht[slot].key_lo = klo;
+                g_ht[slot].key_hi = khi;
+                g_ht[slot].val_lo = vlo;
+                g_ht[slot].val_hi = vhi;
+                memoryBarrierBuffer();
+                atomicExchange(g_ht[slot].state, 2u);
+                done = true;
+            } else if (st == 2u) {
+                slot = (slot + 1u) & pc.ht_mask;
+                probes += 1u;
+            }
+        }
+    }
+}

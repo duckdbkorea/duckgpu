@@ -1,0 +1,13 @@
+# Compiled SPIR-V binaries (embedded into src/include/duckgpu_shaders.hpp)
+shaders/*.spv
+
+# Build / temporary artifacts
+build/
+*.o
+*.so
+*.a
+*.duckdb_extension
+*.bak
+__pycache__/
+*.pyc
+.DS_Store

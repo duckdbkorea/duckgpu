@@ -1,0 +1,153 @@
+// radix_scatter_v2.comp
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputKeys {
+    uvec4 keys[];
+};
+
+layout(std430, binding = 1) readonly buffer InputVals {
+    vec4 vals[];
+};
+
+layout(std430, binding = 2) readonly buffer WgOffsets {
+    uint wg_offsets[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutPairs {
+    uvec2 out_pairs[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_elements;
+    uint elems_per_wg;
+} pc;
+
+// 총 25.0 KB Shared Memory -> Adreno 840(32 KB) 1 WG/CU -> 동시 12 WG * 64 bins = 768 TLB 페이지
+shared uint s_global_off[64];
+shared uint s_bin_cnt[64];
+shared uint s_bin_off[64];
+shared uint s_sg_totals[64];
+shared uint s_tile_k[3072]; // 12 KB
+shared uint s_tile_v[3072]; // 12 KB
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+uint hash_bin(uint raw_k) {
+    return hash_u32(raw_k) >> 26u;
+}
+
+void main() {
+    uint wg_id = gl_WorkGroupID.x;
+    uint lid   = gl_LocalInvocationID.x;
+
+    if (lid < 64u) {
+        s_global_off[lid] = wg_offsets[wg_id * 64u + lid];
+    }
+    barrier();
+
+    uint start = wg_id * pc.elems_per_wg;
+    uint end   = min(pc.num_elements, start + pc.elems_per_wg);
+
+    if (start < end) {
+        uint v_start = start >> 2u;
+        uint v_end   = end >> 2u;
+
+        // 3,072행(768 uvec4) 단위 타일: 빈당 평균 48개(384B = 6 풀 캐시라인) 코얼레싱 버스트
+        for (uint v_base = v_start; v_base < v_end; v_base += 768u) {
+            if (lid < 64u) s_bin_cnt[lid] = 0u;
+            barrier();
+
+            uvec4 ks[3], vs[3], bs[3], rnk[3];
+            bool valid[3];
+
+            for (uint r = 0u; r < 3u; ++r) {
+                uint vi = v_base + r * 256u + lid;
+                valid[r] = (vi < v_end);
+                if (valid[r]) {
+                    ks[r] = keys[vi];
+                    vs[r] = floatBitsToUint(vals[vi]);
+                    bs[r].x = hash_bin(ks[r].x);
+                    bs[r].y = hash_bin(ks[r].y);
+                    bs[r].z = hash_bin(ks[r].z);
+                    bs[r].w = hash_bin(ks[r].w);
+                    rnk[r].x = atomicAdd(s_bin_cnt[bs[r].x], 1u);
+                    rnk[r].y = atomicAdd(s_bin_cnt[bs[r].y], 1u);
+                    rnk[r].z = atomicAdd(s_bin_cnt[bs[r].z], 1u);
+                    rnk[r].w = atomicAdd(s_bin_cnt[bs[r].w], 1u);
+                }
+            }
+            barrier();
+
+            // 64빈 Exclusive Prefix Sum (전체 256 스레드 Uniform 참여)
+            uint cnt_in  = (lid < 64u) ? s_bin_cnt[lid] : 0u;
+            uint sg_excl = subgroupExclusiveAdd(cnt_in);
+            uint sg_tot  = subgroupAdd(cnt_in);
+            if (subgroupElect()) {
+                s_sg_totals[gl_SubgroupID] = sg_tot;
+            }
+            barrier();
+
+            if (lid < 64u) {
+                uint sg_base = 0u;
+                for (uint i = 0u; i < gl_SubgroupID; ++i) {
+                    sg_base += s_sg_totals[i];
+                }
+                s_bin_off[lid] = sg_base + sg_excl;
+            }
+            barrier();
+
+            // Shared Memory 로컬 정렬 재배치
+            for (uint r = 0u; r < 3u; ++r) {
+                if (valid[r]) {
+                    uint p0 = s_bin_off[bs[r].x] + rnk[r].x;
+                    uint p1 = s_bin_off[bs[r].y] + rnk[r].y;
+                    uint p2 = s_bin_off[bs[r].z] + rnk[r].z;
+                    uint p3 = s_bin_off[bs[r].w] + rnk[r].w;
+                    s_tile_k[p0] = ks[r].x; s_tile_v[p0] = vs[r].x;
+                    s_tile_k[p1] = ks[r].y; s_tile_v[p1] = vs[r].y;
+                    s_tile_k[p2] = ks[r].z; s_tile_v[p2] = vs[r].z;
+                    s_tile_k[p3] = ks[r].w; s_tile_v[p3] = vs[r].w;
+                }
+            }
+            barrier();
+
+            // 4개 Subgroup(각 64 스레드)이 4개 빈을 병렬·100% 연속 코얼레싱 플러시
+            uint lane_grp = lid >> 6u; // 0..3
+            uint lane_id  = lid & 63u; // 0..63
+            for (uint b = lane_grp; b < 64u; b += 4u) {
+                uint cnt    = s_bin_cnt[b];
+                uint base_s = s_bin_off[b];
+                uint base_g = s_global_off[b];
+                for (uint j = lane_id; j < cnt; j += 64u) {
+                    out_pairs[base_g + j] = uvec2(s_tile_k[base_s + j], s_tile_v[base_s + j]);
+                }
+                if (lane_id == 0u) {
+                    s_global_off[b] = base_g + cnt;
+                }
+            }
+            barrier();
+        }
+
+        // 4의 배수가 아닌 끝부분 0~3개 처리
+        if (lid == 0u && end == pc.num_elements && (end & 3u) != 0u) {
+            uint rem = end & 3u;
+            uvec4 ks = keys[v_end];
+            uvec4 vs = floatBitsToUint(vals[v_end]);
+            if (rem >= 1u) { uint b = hash_bin(ks.x); out_pairs[s_global_off[b]++] = uvec2(ks.x, vs.x); }
+            if (rem >= 2u) { uint b = hash_bin(ks.y); out_pairs[s_global_off[b]++] = uvec2(ks.y, vs.y); }
+            if (rem >= 3u) { uint b = hash_bin(ks.z); out_pairs[s_global_off[b]++] = uvec2(ks.z, vs.z); }
+        }
+    }
+}
+

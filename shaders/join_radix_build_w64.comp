@@ -1,0 +1,80 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct HTEntryW {
+    uint state;
+    uint _pad0;
+    uint key_lo;
+    uint key_hi;
+    uint val_lo;
+    uint val_hi;
+    uint _pad1;
+    uint _pad2;
+};
+
+layout(std430, binding = 0) readonly buffer DimPairs {
+    uvec4 dim_pairs[];
+};
+
+layout(std430, binding = 1) readonly buffer DimBinOffsets {
+    uint dim_bin_offsets[];
+};
+
+layout(std430, binding = 2) coherent buffer BatchHT {
+    HTEntryW batch_ht[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint bin_start;
+    uint bin_ht_cap;
+    uint wgs_per_bin;
+} pc;
+
+uint64_t hash64(uint64_t x) {
+    x ^= x >> 30;
+    x *= (uint64_t(0xbf58476du) << 32) | uint64_t(0x1ce4e5b9u);
+    x ^= x >> 27;
+    x *= (uint64_t(0x94d049bbu) << 32) | uint64_t(0x133111ebu);
+    x ^= x >> 31;
+    return x;
+}
+
+void main() {
+    uint wg_id    = gl_WorkGroupID.x;
+    uint lid      = gl_LocalInvocationID.x;
+    uint local_b  = wg_id / pc.wgs_per_bin;
+    uint sub      = wg_id - local_b * pc.wgs_per_bin;
+    uint global_b = pc.bin_start + local_b;
+
+    uint ht_base = local_b * pc.bin_ht_cap;
+    uint ht_mask = pc.bin_ht_cap - 1u;
+
+    uint start  = dim_bin_offsets[global_b];
+    uint end    = dim_bin_offsets[global_b + 1u];
+    uint stride = pc.wgs_per_bin * 256u;
+
+    for (uint i = start + sub * 256u + lid; i < end; i += stride) {
+        uvec4 dp = dim_pairs[i];
+        uint64_t k = (uint64_t(dp.y) << 32) | uint64_t(dp.x);
+        uint slot   = uint(hash64(k) >> 16) & ht_mask;
+        uint probes = 0u;
+        bool done   = false;
+        while (!done && probes <= ht_mask) {
+            uint st = atomicCompSwap(batch_ht[ht_base + slot].state, 0u, 1u);
+            if (st == 0u) {
+                batch_ht[ht_base + slot].key_lo = dp.x;
+                batch_ht[ht_base + slot].key_hi = dp.y;
+                batch_ht[ht_base + slot].val_lo = dp.z;
+                batch_ht[ht_base + slot].val_hi = dp.w;
+                memoryBarrierBuffer();
+                atomicExchange(batch_ht[ht_base + slot].state, 2u);
+                done = true;
+            } else if (st == 2u) {
+                slot = (slot + 1u) & ht_mask;
+                probes += 1u;
+            }
+        }
+    }
+}

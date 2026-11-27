@@ -1,0 +1,169 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct HTEntry {
+    uint key;
+    uint val_bits;
+};
+
+struct PartialOut {
+    float sum_hi;
+    float sum_mid;
+    float sum_lo;
+    uint  cnt;
+};
+
+layout(std430, binding = 0) readonly buffer FactKeys {
+    uvec4 fact_keys[];
+};
+
+layout(std430, binding = 1) readonly buffer FactVals {
+    vec4 fact_vals[];
+};
+
+layout(std430, binding = 2) readonly buffer GlobalHT {
+    HTEntry g_ht[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutPartials {
+    PartialOut out_partials[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_fact;
+    uint ht_mask;
+} pc;
+
+shared float s_hi[256];
+shared float s_mid[256];
+shared float s_lo[256];
+shared uint  s_cnt[256];
+
+void df_add_f(inout float hi, inout float lo, float b) {
+    precise float s  = hi + b;
+    precise float v  = s - hi;
+    precise float e  = (hi - (s - v)) + (b - v);
+    precise float c  = lo + e;
+    precise float nh = s + c;
+    precise float nv = nh - s;
+    precise float nl = (s - (nh - nv)) + (c - nv);
+    hi = nh;
+    lo = nl;
+}
+
+void tf_accum_f(inout float r0, inout float r1, inout float r2, float x) {
+    precise float s0 = r0 + x;
+    precise float v0 = s0 - r0;
+    precise float e0 = (r0 - (s0 - v0)) + (x - v0);
+
+    precise float s1 = r1 + e0;
+    precise float v1 = s1 - r1;
+    precise float e1 = (r1 - (s1 - v1)) + (e0 - v1);
+
+    precise float s2 = r2 + e1;
+
+    precise float t1 = s1 + s2;
+    precise float w1 = t1 - s1;
+    precise float u2 = (s1 - (t1 - w1)) + (s2 - w1);
+
+    precise float t0 = s0 + t1;
+    precise float w0 = t0 - s0;
+    precise float u1 = (s0 - (t0 - w0)) + (t1 - w0);
+
+    precise float f1 = u1 + u2;
+    precise float wf = f1 - u1;
+    precise float f2 = (u1 - (f1 - wf)) + (u2 - wf);
+
+    r0 = t0;
+    r1 = f1;
+    r2 = f2;
+}
+
+void tf_add(inout float r0, inout float r1, inout float r2,
+            float b0, float b1, float b2) {
+    tf_accum_f(r0, r1, r2, b0);
+    tf_accum_f(r0, r1, r2, b1);
+    tf_accum_f(r0, r1, r2, b2);
+}
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+void probeOne(uint k, float fv, inout float acc_hi, inout float acc_lo, inout uint acc_cnt) {
+    uint ek = k + 1u;
+    uint slot = hash_u32(k) & pc.ht_mask;
+    while (true) {
+        HTEntry e = g_ht[slot];
+        if (e.key == ek) {
+            precise float prod = fv * uintBitsToFloat(e.val_bits);
+            df_add_f(acc_hi, acc_lo, prod);
+            acc_cnt += 1u;
+            return;
+        }
+        if (e.key == 0u) return;
+        slot = (slot + 1u) & pc.ht_mask;
+    }
+}
+
+void main() {
+    uint gid    = gl_GlobalInvocationID.x;
+    uint lid    = gl_LocalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+    uint num_vec4 = pc.num_fact >> 2u;
+
+    float acc_hi = 0.0;
+    float acc_lo = 0.0;
+    uint acc_cnt = 0u;
+
+    for (uint i = gid; i < num_vec4; i += stride) {
+        uvec4 ks = fact_keys[i];
+        vec4  vs = fact_vals[i];
+        probeOne(ks.x, vs.x, acc_hi, acc_lo, acc_cnt);
+        probeOne(ks.y, vs.y, acc_hi, acc_lo, acc_cnt);
+        probeOne(ks.z, vs.z, acc_hi, acc_lo, acc_cnt);
+        probeOne(ks.w, vs.w, acc_hi, acc_lo, acc_cnt);
+    }
+
+    if (gid == 0u) {
+        uint rem = pc.num_fact & 3u;
+        if (rem > 0u) {
+            uvec4 ks = fact_keys[num_vec4];
+            vec4  vs = fact_vals[num_vec4];
+            if (rem >= 1u) probeOne(ks.x, vs.x, acc_hi, acc_lo, acc_cnt);
+            if (rem >= 2u) probeOne(ks.y, vs.y, acc_hi, acc_lo, acc_cnt);
+            if (rem >= 3u) probeOne(ks.z, vs.z, acc_hi, acc_lo, acc_cnt);
+        }
+    }
+
+    s_hi[lid]  = acc_hi;
+    s_mid[lid] = acc_lo;
+    s_lo[lid]  = 0.0;
+    s_cnt[lid] = acc_cnt;
+    barrier();
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        if (lid < offset) {
+            float r0 = s_hi[lid];
+            float r1 = s_mid[lid];
+            float r2 = s_lo[lid];
+            tf_add(r0, r1, r2, s_hi[lid + offset], s_mid[lid + offset], s_lo[lid + offset]);
+            s_hi[lid]  = r0;
+            s_mid[lid] = r1;
+            s_lo[lid]  = r2;
+            s_cnt[lid] += s_cnt[lid + offset];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        out_partials[gl_WorkGroupID.x] = PartialOut(s_hi[0], s_mid[0], s_lo[0], s_cnt[0]);
+    }
+}

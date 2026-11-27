@@ -1,0 +1,246 @@
+// groupby_hash_v2.comp
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// 16바이트 단일 캐시라인 AoS 슬롯 (key == 0 은 빈 슬롯, 실제 키는 key - 1)
+struct Slot {
+    uint key;
+    uint cnt;
+    uint sum_lo;
+    uint sum_hi;
+};
+
+layout(std430, binding = 0) readonly buffer InputKeys {
+    uvec4 keys[];
+};
+
+layout(std430, binding = 1) readonly buffer InputVals {
+    vec4 vals[];
+};
+
+// coherent 제거: 삽입 완료된 불변 key 조회 시 L1 캐시 적극 활용, 갱신은 atomic으로 일관성 보장
+layout(std430, binding = 2) buffer GlobalHT {
+    Slot g_ht[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_elements;
+    uint ht_capacity;   // 2의 거듭제곱
+    uint use_local_ht;  // 1: Shared 로컬 HT + 글로벌 병합, 0: 글로벌 HT 직행
+} pc;
+
+const uint  EMPTY_KEY       = 0u;
+const float FIXED_SCALE     = 4096.0;
+const uint  LOCAL_SLOTS     = 1024u; // 1024 * 16B = 16 KB Shared Memory (Adreno 840 32 KB 여유)
+const uint  LOCAL_MASK      = LOCAL_SLOTS - 1u;
+const uint  MAX_LOCAL_PROBE = 8u;
+
+shared Slot s_ht[LOCAL_SLOTS];
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+// 64-bit 2의 보수 고정소수점 덧셈 (단일 32-bit 하드웨어 atomicAdd, CAS 루프 0회)
+void addFixed64Global(uint slot, uint lo, uint hi) {
+    uint old_lo = atomicAdd(g_ht[slot].sum_lo, lo);
+    uint carry = ((old_lo + lo) < old_lo) ? 1u : 0u;
+    uint total_hi = hi + carry;
+    if (total_hi != 0u) {
+        atomicAdd(g_ht[slot].sum_hi, total_hi);
+    }
+}
+
+void addFixed64Shared(uint slot, uint lo, uint hi) {
+    uint old_lo = atomicAdd(s_ht[slot].sum_lo, lo);
+    uint carry = ((old_lo + lo) < old_lo) ? 1u : 0u;
+    uint total_hi = hi + carry;
+    if (total_hi != 0u) {
+        atomicAdd(s_ht[slot].sum_hi, total_hi);
+    }
+}
+
+void insertGlobalRaw(uint ek, uint lo, uint hi, uint cnt) {
+    uint mask = pc.ht_capacity - 1u;
+    uint slot = hash_u32(ek) & mask;
+    for (uint p = 0u; p < pc.ht_capacity; ++p) {
+        uint cur = g_ht[slot].key;
+        if (cur == ek) {
+            addFixed64Global(slot, lo, hi);
+            atomicAdd(g_ht[slot].cnt, cnt);
+            return;
+        }
+        if (cur == EMPTY_KEY) {
+            uint prev = atomicCompSwap(g_ht[slot].key, EMPTY_KEY, ek);
+            if (prev == EMPTY_KEY || prev == ek) {
+                addFixed64Global(slot, lo, hi);
+                atomicAdd(g_ht[slot].cnt, cnt);
+                return;
+            }
+        }
+        slot = (slot + 1u) & mask;
+    }
+}
+
+void insertRowFloat(uint raw_k, float val, uint cnt) {
+    uint ek = raw_k + 1u;
+    uint64_t bits = uint64_t(int64_t(round(val * FIXED_SCALE)));
+    uint lo = uint(bits);
+    uint hi = uint(bits >> 32u);
+
+    if (pc.use_local_ht != 0u) {
+        uint slot = hash_u32(ek) & LOCAL_MASK;
+        for (uint p = 0u; p < MAX_LOCAL_PROBE; ++p) {
+            uint cur = s_ht[slot].key;
+            if (cur == ek) {
+                addFixed64Shared(slot, lo, hi);
+                atomicAdd(s_ht[slot].cnt, cnt);
+                return;
+            }
+            if (cur == EMPTY_KEY) {
+                uint prev = atomicCompSwap(s_ht[slot].key, EMPTY_KEY, ek);
+                if (prev == EMPTY_KEY || prev == ek) {
+                    addFixed64Shared(slot, lo, hi);
+                    atomicAdd(s_ht[slot].cnt, cnt);
+                    return;
+                }
+            }
+            slot = (slot + 1u) & LOCAL_MASK;
+        }
+    }
+    insertGlobalRaw(ek, lo, hi, cnt);
+}
+
+// 100% Uniform 제어 흐름 Subgroup Ballot 부분 키 병합 (최대 2개 지배적 키 즉시 압축)
+void processRowSubgroup(uint k, float v, uint cnt) {
+    uint k0 = subgroupBroadcastFirst(k);
+    bool m0 = (k == k0);
+    uvec4 b0 = subgroupBallot(m0);
+    uint c0 = subgroupBallotBitCount(b0);
+
+    // 전체 Subgroup(64 스레드) 동일 키 고속 경로
+    if (c0 == gl_SubgroupSize) {
+        float s0 = subgroupAdd(v);
+        uint  n0 = subgroupAdd(cnt);
+        if (subgroupElect()) {
+            insertRowFloat(k0, s0, n0);
+        }
+        return;
+    }
+
+    bool handled = false;
+    // 4개 이상 스레드가 같은 키를 공유할 때만 병합 (Uniform 랜덤 100K에서는 즉시 패스)
+    if (c0 >= 4u) {
+        float s0 = subgroupAdd(m0 ? v : 0.0);
+        uint  n0 = subgroupAdd(m0 ? cnt : 0u);
+        if (subgroupElect()) {
+            insertRowFloat(k0, s0, n0);
+        }
+        handled = m0;
+
+        // 잔여 레인에서 2번째 지배적 키 탐색 (128행 클러스터의 뒤쪽 32스레드 즉시 병합)
+        uvec4 rem_b = subgroupBallot(!handled);
+        if (subgroupBallotBitCount(rem_b) >= 4u) {
+            uint first_rem = subgroupBallotFindLSB(rem_b);
+            uint k1 = subgroupShuffle(k, first_rem);
+            bool m1 = (!handled) && (k == k1);
+            uvec4 b1 = subgroupBallot(m1);
+            if (subgroupBallotBitCount(b1) >= 4u) {
+                float s1 = subgroupAdd(m1 ? v : 0.0);
+                uint  n1 = subgroupAdd(m1 ? cnt : 0u);
+                if (gl_SubgroupInvocationID == first_rem) {
+                    insertRowFloat(k1, s1, n1);
+                }
+                handled = handled || m1;
+            }
+        }
+    }
+
+    if (!handled) {
+        insertRowFloat(k, v, cnt);
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+    // 1. 로컬 Shared HT 초기화
+    if (pc.use_local_ht != 0u) {
+        for (uint s = lid; s < LOCAL_SLOTS; s += 256u) {
+            s_ht[s].key = EMPTY_KEY;
+            s_ht[s].cnt = 0u;
+            s_ht[s].sum_lo = 0u;
+            s_ht[s].sum_hi = 0u;
+        }
+        barrier();
+    }
+
+    // 2. 128-bit 벡터 스캔 + Subgroup-Uniform RLE + Ballot 병합
+    uint num_vec4 = pc.num_elements >> 2u;
+    uint uniform_end = (num_vec4 / stride) * stride;
+
+    for (uint i = gid; i < uniform_end; i += stride) {
+        uvec4 ks = keys[i];
+        vec4  vs = vals[i];
+        bool same4 = (ks.x == ks.y) && (ks.x == ks.z) && (ks.x == ks.w);
+        if (subgroupAll(same4)) {
+            // 스레드당 4행을 레지스터에서 먼저 1행으로 압축
+            float s4 = (vs.x + vs.y) + (vs.z + vs.w);
+            processRowSubgroup(ks.x, s4, 4u);
+        } else {
+            processRowSubgroup(ks.x, vs.x, 1u);
+            processRowSubgroup(ks.y, vs.y, 1u);
+            processRowSubgroup(ks.z, vs.z, 1u);
+            processRowSubgroup(ks.w, vs.w, 1u);
+        }
+    }
+
+    // 마지막 부분 라운드 (Non-uniform 영역은 스칼라 안전 처리)
+    uint tail_idx = uniform_end + gid;
+    if (tail_idx < num_vec4) {
+        uvec4 ks = keys[tail_idx];
+        vec4  vs = vals[tail_idx];
+        insertRowFloat(ks.x, vs.x, 1u);
+        insertRowFloat(ks.y, vs.y, 1u);
+        insertRowFloat(ks.z, vs.z, 1u);
+        insertRowFloat(ks.w, vs.w, 1u);
+    }
+
+    // 4의 배수가 아닌 끝부분 0~3개 요소 처리
+    if (gid == 0u) {
+        uint rem = pc.num_elements & 3u;
+        if (rem > 0u) {
+            uvec4 ks = keys[num_vec4];
+            vec4  vs = vals[num_vec4];
+            if (rem >= 1u) insertRowFloat(ks.x, vs.x, 1u);
+            if (rem >= 2u) insertRowFloat(ks.y, vs.y, 1u);
+            if (rem >= 3u) insertRowFloat(ks.z, vs.z, 1u);
+        }
+    }
+
+    // 3. 로컬 Shared HT -> 글로벌 AoS HT 무손실 64-bit 고정소수점 병합
+    if (pc.use_local_ht != 0u) {
+        barrier();
+        for (uint s = lid; s < LOCAL_SLOTS; s += 256u) {
+            uint ek = s_ht[s].key;
+            if (ek != EMPTY_KEY) {
+                insertGlobalRaw(ek, s_ht[s].sum_lo, s_ht[s].sum_hi, s_ht[s].cnt);
+            }
+        }
+    }
+}
+

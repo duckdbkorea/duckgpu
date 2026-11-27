@@ -1,0 +1,51 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WgHistIn {
+    uint wg_hist[];
+};
+
+layout(std430, binding = 1) buffer WgOffOut {
+    uint wg_off[];
+};
+
+layout(std430, binding = 2) writeonly buffer BinOffOut {
+    uint bin_off[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_wgs;
+} pc;
+
+shared uint s_bin_totals[64];
+shared uint s_bin_base[64];
+
+void main() {
+    uint b = gl_LocalInvocationID.x;
+
+    uint sum = 0u;
+    for (uint w = 0u; w < pc.num_wgs; ++w) {
+        uint c = wg_hist[w * 64u + b];
+        wg_off[w * 64u + b] = sum;
+        sum += c;
+    }
+    s_bin_totals[b] = sum;
+    barrier();
+
+    if (b == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 64u; ++i) {
+            bin_off[i]    = acc;
+            s_bin_base[i] = acc;
+            acc += s_bin_totals[i];
+        }
+        bin_off[64u] = acc;
+    }
+    barrier();
+
+    uint base = s_bin_base[b];
+    for (uint w = 0u; w < pc.num_wgs; ++w) {
+        wg_off[w * 64u + b] += base;
+    }
+}

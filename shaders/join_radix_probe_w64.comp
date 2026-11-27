@@ -1,0 +1,327 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct HTEntryW {
+    uint state;
+    uint _pad0;
+    uint key_lo;
+    uint key_hi;
+    uint val_lo;
+    uint val_hi;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct PartialOut {
+    float sum_hi;
+    float sum_mid;
+    float sum_lo;
+    uint  cnt;
+};
+
+layout(std430, binding = 0) readonly buffer FactPairs {
+    uvec4 fact_pairs[];
+};
+
+layout(std430, binding = 1) readonly buffer FactBinOffsets {
+    uint fact_bin_offsets[];
+};
+
+layout(std430, binding = 2) readonly buffer BatchHT {
+    HTEntryW batch_ht[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutPartials {
+    PartialOut out_partials[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint bin_start;
+    uint bin_ht_cap;
+    uint wgs_per_bin;
+    uint fval_mode; // 0: F32, 1: F64
+    uint dval_mode; // 0: F32, 1: F64
+} pc;
+
+shared float s_hi[256];
+shared float s_mid[256];
+shared float s_lo[256];
+shared uint  s_cnt[256];
+
+const uint64_t ABS_MASK  = (uint64_t(0x7FFFFFFFu) << 32) | uint64_t(0xFFFFFFFFu);
+const uint64_t MANT_MASK = (uint64_t(0x000FFFFFu) << 32) | uint64_t(0xFFFFFFFFu);
+
+uint64_t hash64(uint64_t x) {
+    x ^= x >> 30;
+    x *= (uint64_t(0xbf58476du) << 32) | uint64_t(0x1ce4e5b9u);
+    x ^= x >> 27;
+    x *= (uint64_t(0x94d049bbu) << 32) | uint64_t(0x133111ebu);
+    x ^= x >> 31;
+    return x;
+}
+
+void df_add_f(inout float hi, inout float lo, float b) {
+    precise float s  = hi + b;
+    precise float v  = s - hi;
+    precise float e  = (hi - (s - v)) + (b - v);
+    precise float c  = lo + e;
+    precise float nh = s + c;
+    precise float nv = nh - s;
+    precise float nl = (s - (nh - nv)) + (c - nv);
+    hi = nh; lo = nl;
+}
+
+void tf_accum_f(inout float r0, inout float r1, inout float r2, float x) {
+    precise float s0 = r0 + x;
+    precise float v0 = s0 - r0;
+    precise float e0 = (r0 - (s0 - v0)) + (x - v0);
+
+    precise float s1 = r1 + e0;
+    precise float v1 = s1 - r1;
+    precise float e1 = (r1 - (s1 - v1)) + (e0 - v1);
+
+    precise float s2 = r2 + e1;
+
+    precise float t1 = s1 + s2;
+    precise float w1 = t1 - s1;
+    precise float u2 = (s1 - (t1 - w1)) + (s2 - w1);
+
+    precise float t0 = s0 + t1;
+    precise float w0 = t0 - s0;
+    precise float u1 = (s0 - (t0 - w0)) + (t1 - w0);
+
+    precise float f1 = u1 + u2;
+    precise float wf = f1 - u1;
+    precise float f2 = (u1 - (f1 - wf)) + (u2 - wf);
+
+    r0 = t0; r1 = f1; r2 = f2;
+}
+
+void tf_add(inout float r0, inout float r1, inout float r2,
+            float b0, float b1, float b2) {
+    tf_accum_f(r0, r1, r2, b0);
+    tf_accum_f(r0, r1, r2, b1);
+    tf_accum_f(r0, r1, r2, b2);
+}
+
+uint64_t f32_to_f64_bits(uint b) {
+    uint sign = b >> 31u;
+    uint exp  = (b >> 23u) & 0xFFu;
+    uint mant = b & 0x7FFFFFu;
+    if (exp == 0u) return uint64_t(sign) << 63;
+    if (exp == 0xFFu) return (uint64_t(sign) << 63) | (uint64_t(0x7FFu) << 52) | (uint64_t(mant) << 29);
+    uint64_t exp64 = uint64_t(int(exp) - 127 + 1023);
+    return (uint64_t(sign) << 63) | (exp64 << 52) | (uint64_t(mant) << 29);
+}
+
+uint64_t f64_mul_bits(uint64_t a_bits, uint64_t b_bits) {
+    uint64_t sign = (a_bits ^ b_bits) >> 63;
+    int raw_ea = int((a_bits >> 52) & uint64_t(0x7FFu));
+    int raw_eb = int((b_bits >> 52) & uint64_t(0x7FFu));
+    if (raw_ea == 0 || raw_eb == 0 || raw_ea == 0x7FF || raw_eb == 0x7FF) {
+        return uint64_t(0);
+    }
+    uint64_t Ma = (uint64_t(1) << 52) | (a_bits & MANT_MASK);
+    uint64_t Mb = (uint64_t(1) << 52) | (b_bits & MANT_MASK);
+    uint64_t ah = Ma >> 26;
+    uint64_t al = Ma & uint64_t(0x3FFFFFFu);
+    uint64_t bh = Mb >> 26;
+    uint64_t bl = Mb & uint64_t(0x3FFFFFFu);
+
+    uint64_t p_ll  = al * bl;
+    uint64_t p_mid = ah * bl + al * bh + (p_ll >> 26);
+    uint64_t p_top = ah * bh + (p_mid >> 26);
+    uint64_t rem26  = p_mid & uint64_t(0x3FFFFFFu);
+    uint64_t rem_lo = p_ll  & uint64_t(0x3FFFFFFu);
+
+    int exp = (raw_ea - 1023) + (raw_eb - 1023);
+    uint64_t mant;
+    bool round_up;
+    if ((p_top & (uint64_t(1) << 53)) != uint64_t(0)) {
+        exp += 1;
+        uint64_t guard = p_top & uint64_t(1);
+        bool sticky = (rem26 != uint64_t(0)) || (rem_lo != uint64_t(0));
+        mant = p_top >> 1;
+        round_up = (guard != uint64_t(0)) && (sticky || ((mant & uint64_t(1)) != uint64_t(0)));
+    } else {
+        uint64_t guard = (rem26 >> 25) & uint64_t(1);
+        bool sticky = ((rem26 & uint64_t(0x1FFFFFFu)) != uint64_t(0)) || (rem_lo != uint64_t(0));
+        mant = p_top;
+        round_up = (guard != uint64_t(0)) && (sticky || ((mant & uint64_t(1)) != uint64_t(0)));
+    }
+    if (round_up) {
+        mant += uint64_t(1);
+        if ((mant & (uint64_t(1) << 53)) != uint64_t(0)) {
+            mant >>= 1;
+            exp += 1;
+        }
+    }
+    int biased = exp + 1023;
+    if (biased <= 0 || biased >= 0x7FF) return uint64_t(0);
+    return (sign << 63) | (uint64_t(biased) << 52) | (mant & MANT_MASK);
+}
+
+void f64_decode(uint64_t bits, out float d_hi, out float d_mid, out float d_lo) {
+    uint64_t abs_bits = bits & ABS_MASK;
+    if (abs_bits == uint64_t(0)) { d_hi = 0.0; d_mid = 0.0; d_lo = 0.0; return; }
+    uint sign_bit = uint(bits >> 63);
+    int raw_exp = int((abs_bits >> 52) & uint64_t(0x7FFu));
+    if (raw_exp == 0 || raw_exp == 0x7FF) { d_hi = 0.0; d_mid = 0.0; d_lo = 0.0; return; }
+    int exp = raw_exp - 1023;
+    if (exp < -126 || exp > 127) { d_hi = 0.0; d_mid = 0.0; d_lo = 0.0; return; }
+    uint64_t M = (uint64_t(1) << 52) | (abs_bits & MANT_MASK);
+    uint m_hi = uint(M >> 29);
+    d_hi = uintBitsToFloat((sign_bit << 31) | (uint(exp + 127) << 23) | (m_hi & 0x7FFFFFu));
+    if (exp >= -74) {
+        float sgn = (sign_bit != 0u) ? -1.0 : 1.0;
+        uint m_mid = uint((M >> 5) & uint64_t(0xFFFFFFu));
+        uint m_lo  = uint(M & uint64_t(0x1Fu));
+        d_mid = sgn * float(m_mid) * uintBitsToFloat(uint(exp + 80) << 23);
+        d_lo  = sgn * float(m_lo)  * uintBitsToFloat(uint(exp + 75) << 23);
+    } else {
+        d_mid = 0.0; d_lo = 0.0;
+    }
+}
+
+bool probeCollisionW(uint ht_base, uint ht_mask, uint s, uint klo, uint khi,
+                     out uint dv_lo, out uint dv_hi) {
+    for (uint p = 1u; p <= ht_mask; ++p) {
+        HTEntryW e = batch_ht[ht_base + s];
+        if (e.state == 0u) return false;
+        if (e.key_lo == klo && e.key_hi == khi) {
+            dv_lo = e.val_lo;
+            dv_hi = e.val_hi;
+            return true;
+        }
+        s = (s + 1u) & ht_mask;
+    }
+    return false;
+}
+
+void acc_match(uint fv_lo, uint fv_hi, uint dv_lo, uint dv_hi, bool both_f32,
+               inout float hi0, inout float hi1,
+               inout float mid0, inout float mid1,
+               inout float lo0, inout float lo1,
+               inout uint acc_cnt) {
+    if (both_f32) {
+        precise float prod = uintBitsToFloat(fv_lo) * uintBitsToFloat(dv_lo);
+        df_add_f(hi0, hi1, prod);
+    } else {
+        uint64_t fb = (pc.fval_mode == 0u) ? f32_to_f64_bits(fv_lo)
+                                           : ((uint64_t(fv_hi) << 32) | uint64_t(fv_lo));
+        uint64_t db = (pc.dval_mode == 0u) ? f32_to_f64_bits(dv_lo)
+                                           : ((uint64_t(dv_hi) << 32) | uint64_t(dv_lo));
+        float dh, dm, dl;
+        f64_decode(f64_mul_bits(fb, db), dh, dm, dl);
+        df_add_f(hi0, hi1, dh);
+        df_add_f(mid0, mid1, dm);
+        df_add_f(lo0, lo1, dl);
+    }
+    acc_cnt += 1u;
+}
+
+#define HANDLE_PROBE(FP, SLOT, ENTRY) do { \
+    if ((ENTRY).state != 0u) { \
+        if ((ENTRY).key_lo == (FP).x && (ENTRY).key_hi == (FP).y) { \
+            acc_match((FP).z, (FP).w, (ENTRY).val_lo, (ENTRY).val_hi, both_f32, \
+                      hi0, hi1, mid0, mid1, lo0, lo1, acc_cnt); \
+        } else { \
+            uint _dlo, _dhi; \
+            if (probeCollisionW(ht_base, ht_mask, ((SLOT) + 1u) & ht_mask, (FP).x, (FP).y, _dlo, _dhi)) { \
+                acc_match((FP).z, (FP).w, _dlo, _dhi, both_f32, \
+                          hi0, hi1, mid0, mid1, lo0, lo1, acc_cnt); \
+            } \
+        } \
+    } \
+} while (false)
+
+void main() {
+    uint wg_id    = gl_WorkGroupID.x;
+    uint lid      = gl_LocalInvocationID.x;
+    uint local_b  = wg_id / pc.wgs_per_bin;
+    uint sub      = wg_id - local_b * pc.wgs_per_bin;
+    uint global_b = pc.bin_start + local_b;
+
+    uint ht_base = local_b * pc.bin_ht_cap;
+    uint ht_mask = pc.bin_ht_cap - 1u;
+
+    uint start   = fact_bin_offsets[global_b];
+    uint end     = fact_bin_offsets[global_b + 1u];
+    uint stride  = pc.wgs_per_bin * 256u;
+    uint stride2 = stride * 2u;
+    uint stride3 = stride * 3u;
+    uint stride4 = stride * 4u;
+
+    float hi0 = 0.0, hi1 = 0.0;
+    float mid0 = 0.0, mid1 = 0.0;
+    float lo0 = 0.0, lo1 = 0.0;
+    uint  acc_cnt = 0u;
+    bool  both_f32 = (pc.fval_mode == 0u && pc.dval_mode == 0u);
+
+    uint i = start + sub * 256u + lid;
+    for (; i + stride3 < end; i += stride4) {
+        // 1) 4-Way fact_pairs 동시 로드
+        uvec4 fp0 = fact_pairs[i];
+        uvec4 fp1 = fact_pairs[i + stride];
+        uvec4 fp2 = fact_pairs[i + stride2];
+        uvec4 fp3 = fact_pairs[i + stride3];
+
+        // 2) 4-Way 해시 계산
+        uint s0 = uint(hash64((uint64_t(fp0.y) << 32) | uint64_t(fp0.x)) >> 16) & ht_mask;
+        uint s1 = uint(hash64((uint64_t(fp1.y) << 32) | uint64_t(fp1.x)) >> 16) & ht_mask;
+        uint s2 = uint(hash64((uint64_t(fp2.y) << 32) | uint64_t(fp2.x)) >> 16) & ht_mask;
+        uint s3 = uint(hash64((uint64_t(fp3.y) << 32) | uint64_t(fp3.x)) >> 16) & ht_mask;
+
+        // 3) 4-Way HT 동시 로드 (SLC/L2 지연 은폐)
+        HTEntryW e0 = batch_ht[ht_base + s0];
+        HTEntryW e1 = batch_ht[ht_base + s1];
+        HTEntryW e2 = batch_ht[ht_base + s2];
+        HTEntryW e3 = batch_ht[ht_base + s3];
+
+        // 4) 매칭 및 TF72/DF64 누적
+        HANDLE_PROBE(fp0, s0, e0);
+        HANDLE_PROBE(fp1, s1, e1);
+        HANDLE_PROBE(fp2, s2, e2);
+        HANDLE_PROBE(fp3, s3, e3);
+    }
+
+    for (; i < end; i += stride) {
+        uvec4 fp = fact_pairs[i];
+        uint s = uint(hash64((uint64_t(fp.y) << 32) | uint64_t(fp.x)) >> 16) & ht_mask;
+        HTEntryW e = batch_ht[ht_base + s];
+        HANDLE_PROBE(fp, s, e);
+    }
+
+    float r0 = hi0, r1 = hi1, r2 = 0.0;
+    if (!both_f32) {
+        tf_add(r0, r1, r2, mid0, mid1, 0.0);
+        tf_add(r0, r1, r2, lo0,  lo1,  0.0);
+    }
+
+    s_hi[lid]  = r0;
+    s_mid[lid] = r1;
+    s_lo[lid]  = r2;
+    s_cnt[lid] = acc_cnt;
+    barrier();
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        if (lid < offset) {
+            float a0 = s_hi[lid];
+            float a1 = s_mid[lid];
+            float a2 = s_lo[lid];
+            tf_add(a0, a1, a2, s_hi[lid + offset], s_mid[lid + offset], s_lo[lid + offset]);
+            s_hi[lid]  = a0;
+            s_mid[lid] = a1;
+            s_lo[lid]  = a2;
+            s_cnt[lid] += s_cnt[lid + offset];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        out_partials[global_b * pc.wgs_per_bin + sub] =
+            PartialOut(s_hi[0], s_mid[0], s_lo[0], s_cnt[0]);
+    }
+}

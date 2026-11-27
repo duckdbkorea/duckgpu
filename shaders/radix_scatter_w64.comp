@@ -1,0 +1,144 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer KeysIn {
+    uint keys_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer ValsIn {
+    uint vals_u32[];
+};
+
+layout(std430, binding = 2) readonly buffer WgOffIn {
+    uint wg_off[];
+};
+
+layout(std430, binding = 3) writeonly buffer PairsOut {
+    uvec4 pairs_out[]; // (key_lo, key_hi, val_lo, val_hi)
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_elements;
+    uint elems_per_wg;
+    uint key_mode; // 0: U32, 1: I32, 2: I64
+    uint val_mode; // 0: F32, 1: F64
+} pc;
+
+// 총 Shared Memory: 16 KB (s_stage) + ~1.1 KB (메타) = 17.1 KB
+shared uvec4 s_stage[1024];
+shared uint  s_bin_cnt[64];
+shared uint  s_tile_off[64];
+shared uint  s_global_off[64];
+shared uint  s_global_base[64];
+shared uint  s_sg_tot[16];
+
+uint64_t hash64(uint64_t x) {
+    x ^= x >> 30;
+    x *= (uint64_t(0xbf58476du) << 32) | uint64_t(0x1ce4e5b9u);
+    x ^= x >> 27;
+    x *= (uint64_t(0x94d049bbu) << 32) | uint64_t(0x133111ebu);
+    x ^= x >> 31;
+    return x;
+}
+
+void load_item(uint idx, out uvec4 kv, out uint bin, out uint lpos) {
+    uint64_t k;
+    if (pc.key_mode == 0u) {
+        k = uint64_t(keys_u32[idx]);
+    } else if (pc.key_mode == 1u) {
+        k = uint64_t(int64_t(int(keys_u32[idx])));
+    } else {
+        k = (uint64_t(keys_u32[idx * 2u + 1u]) << 32) | uint64_t(keys_u32[idx * 2u]);
+    }
+    uint vlo = (pc.val_mode == 0u) ? vals_u32[idx] : vals_u32[idx * 2u];
+    uint vhi = (pc.val_mode == 0u) ? 0u            : vals_u32[idx * 2u + 1u];
+
+    bin  = uint(hash64(k) & uint64_t(63u));
+    kv   = uvec4(uint(k & uint64_t(0xFFFFFFFFu)), uint(k >> 32), vlo, vhi);
+    lpos = atomicAdd(s_bin_cnt[bin], 1u);
+}
+
+void main() {
+    uint wg_id = gl_WorkGroupID.x;
+    uint lid   = gl_LocalInvocationID.x;
+
+    if (lid < 64u) {
+        s_global_off[lid] = wg_off[wg_id * 64u + lid];
+    }
+    barrier();
+
+    uint start = wg_id * pc.elems_per_wg;
+    uint end   = min(start + pc.elems_per_wg, pc.num_elements);
+
+    uint grp  = lid >> 5u; // 0..7 (동시 8개 빈)
+    uint lane = lid & 31u; // 0..31 (빈당 32레인 연속 버스트 쓰기)
+
+    for (uint tile_start = start; tile_start < end; tile_start += 1024u) {
+        if (lid < 64u) s_bin_cnt[lid] = 0u;
+        barrier();
+
+        // 1) 스레드당 4원소 로드 및 빈별 로컬 오프셋 예약 (SSA 레지스터 유지)
+        uvec4 kv0, kv1, kv2, kv3;
+        uint  b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+        uint  lp0 = 0u, lp1 = 0u, lp2 = 0u, lp3 = 0u;
+
+        uint idx0 = tile_start + lid;
+        uint idx1 = idx0 + 256u;
+        uint idx2 = idx0 + 512u;
+        uint idx3 = idx0 + 768u;
+
+        bool v0 = (idx0 < end);
+        bool v1 = (idx1 < end);
+        bool v2 = (idx2 < end);
+        bool v3 = (idx3 < end);
+
+        if (v0) load_item(idx0, kv0, b0, lp0);
+        if (v1) load_item(idx1, kv1, b1, lp1);
+        if (v2) load_item(idx2, kv2, b2, lp2);
+        if (v3) load_item(idx3, kv3, b3, lp3);
+        barrier();
+
+        // 2) 64-Bin 타일 내 Prefix Sum (Uniform Subgroup Scan)
+        uint c_val   = (lid < 64u) ? s_bin_cnt[lid] : 0u;
+        uint sg_excl = subgroupExclusiveAdd(c_val);
+        uint sg_tot  = subgroupAdd(c_val);
+        if (subgroupElect()) {
+            s_sg_tot[gl_SubgroupID] = sg_tot;
+        }
+        barrier();
+
+        if (lid < 64u) {
+            uint prefix = 0u;
+            for (uint s = 0u; s < gl_SubgroupID; ++s) {
+                prefix += s_sg_tot[s];
+            }
+            s_tile_off[lid]    = prefix + sg_excl;
+            s_global_base[lid] = s_global_off[lid];
+            s_global_off[lid] += c_val;
+        }
+        barrier();
+
+        // 3) Shared Memory에 빈별 연속 정렬 적재
+        if (v0) s_stage[s_tile_off[b0] + lp0] = kv0;
+        if (v1) s_stage[s_tile_off[b1] + lp1] = kv1;
+        if (v2) s_stage[s_tile_off[b2] + lp2] = kv2;
+        if (v3) s_stage[s_tile_off[b3] + lp3] = kv3;
+        barrier();
+
+        // 4) 8개 빈 × 32레인 코얼레싱 버스트 플러시 (WC 메모리 연속 쓰기)
+        for (uint b_base = 0u; b_base < 64u; b_base += 8u) {
+            uint b     = b_base + grp;
+            uint cnt   = s_bin_cnt[b];
+            uint t_off = s_tile_off[b];
+            uint g_off = s_global_base[b];
+            for (uint k = lane; k < cnt; k += 32u) {
+                pairs_out[g_off + k] = s_stage[t_off + k];
+            }
+        }
+        barrier();
+    }
+}

@@ -1,0 +1,58 @@
+// radix_scan_v2.comp
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WgHist {
+    uint wg_hist[];
+};
+
+layout(std430, binding = 1) buffer WgOffsets {
+    uint wg_offsets[];
+};
+
+layout(std430, binding = 2) writeonly buffer BinOffsets {
+    uint bin_offsets[]; // 크기 65
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_wgs;
+} pc;
+
+shared uint s_sg_totals[64];
+
+void main() {
+    uint b = gl_LocalInvocationID.x; // 0..63
+
+    uint bin_total = 0u;
+    for (uint wg = 0u; wg < pc.num_wgs; ++wg) {
+        uint c = wg_hist[wg * 64u + b];
+        wg_offsets[wg * 64u + b] = bin_total;
+        bin_total += c;
+    }
+
+    uint sg_excl = subgroupExclusiveAdd(bin_total);
+    uint sg_tot  = subgroupAdd(bin_total);
+    if (subgroupElect()) {
+        s_sg_totals[gl_SubgroupID] = sg_tot;
+    }
+    barrier();
+
+    uint sg_base = 0u;
+    for (uint i = 0u; i < gl_SubgroupID; ++i) {
+        sg_base += s_sg_totals[i];
+    }
+    uint bin_base = sg_base + sg_excl;
+
+    bin_offsets[b] = bin_base;
+    if (b == 63u) {
+        bin_offsets[64u] = bin_base + bin_total;
+    }
+
+    for (uint wg = 0u; wg < pc.num_wgs; ++wg) {
+        wg_offsets[wg * 64u + b] += bin_base;
+    }
+}
+

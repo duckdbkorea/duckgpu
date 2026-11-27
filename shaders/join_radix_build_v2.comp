@@ -1,0 +1,68 @@
+// join_radix_build_v2.comp
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct HTEntry {
+    uint key;      // 0 = empty, else raw_key + 1
+    uint val_bits; // floatBitsToUint(dim_val)
+};
+
+layout(std430, binding = 0) readonly buffer DimPairs {
+    uvec2 dim_pairs[];
+};
+
+layout(std430, binding = 1) readonly buffer DimBinOffsets {
+    uint dim_bin_offsets[];
+};
+
+layout(std430, binding = 2) buffer BatchHT {
+    HTEntry batch_ht[]; // [local_b * bin_ht_cap + slot] (총 4~8 MB SLC 상주)
+};
+
+layout(push_constant) uniform PushConstants {
+    uint bin_start;
+    uint bin_ht_cap;  // 2의 거듭제곱
+    uint wgs_per_bin; // 배치 내 빈당 WG 수 (4~8)
+} pc;
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+void main() {
+    uint wg_id = gl_WorkGroupID.x;
+    uint lid   = gl_LocalInvocationID.x;
+
+    uint local_b  = wg_id / pc.wgs_per_bin;
+    uint sub      = wg_id - local_b * pc.wgs_per_bin;
+    uint global_b = pc.bin_start + local_b;
+
+    uint ht_base = local_b * pc.bin_ht_cap;
+    uint ht_mask = pc.bin_ht_cap - 1u;
+
+    uint start  = dim_bin_offsets[global_b];
+    uint end    = dim_bin_offsets[global_b + 1u];
+    uint stride = pc.wgs_per_bin * 256u;
+
+    for (uint i = start + sub * 256u + lid; i < end; i += stride) {
+        uvec2 dp = dim_pairs[i];
+        uint ek = dp.x + 1u;
+        uint slot = hash_u32(dp.x) & ht_mask;
+        for (uint p = 0u; p <= ht_mask; ++p) {
+            uint gidx = ht_base + slot;
+            uint prev = atomicCompSwap(batch_ht[gidx].key, 0u, ek);
+            if (prev == 0u || prev == ek) {
+                batch_ht[gidx].val_bits = dp.y;
+                break;
+            }
+            slot = (slot + 1u) & ht_mask;
+        }
+    }
+}
+

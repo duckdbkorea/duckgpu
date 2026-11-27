@@ -1,0 +1,152 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputVals {
+    vec4 vals[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutSums {
+    vec4 out_sums[]; // (sum_hi, sum_mid, sum_lo, 0.0)
+};
+
+layout(std430, binding = 2) writeonly buffer OutCounts {
+    uint out_counts[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint  num_elements;
+    float threshold;
+    uint  op_code; // 0:gt, 1:ge, 2:lt, 3:le, 4:eq
+} pc;
+
+shared float s_hi[256];
+shared float s_mid[256];
+shared float s_lo[256];
+shared uint  s_cnt[256];
+
+void df_add_f(inout float hi, inout float lo, float b) {
+    precise float s  = hi + b;
+    precise float v  = s - hi;
+    precise float e  = (hi - (s - v)) + (b - v);
+    precise float c  = lo + e;
+    precise float nh = s + c;
+    precise float nv = nh - s;
+    precise float nl = (s - (nh - nv)) + (c - nv);
+    hi = nh;
+    lo = nl;
+}
+
+void tf_accum_f(inout float r0, inout float r1, inout float r2, float x) {
+    precise float s0 = r0 + x;
+    precise float v0 = s0 - r0;
+    precise float e0 = (r0 - (s0 - v0)) + (x - v0);
+
+    precise float s1 = r1 + e0;
+    precise float v1 = s1 - r1;
+    precise float e1 = (r1 - (s1 - v1)) + (e0 - v1);
+
+    precise float s2 = r2 + e1;
+
+    precise float t1 = s1 + s2;
+    precise float w1 = t1 - s1;
+    precise float u2 = (s1 - (t1 - w1)) + (s2 - w1);
+
+    precise float t0 = s0 + t1;
+    precise float w0 = t0 - s0;
+    precise float u1 = (s0 - (t0 - w0)) + (t1 - w0);
+
+    precise float f1 = u1 + u2;
+    precise float wf = f1 - u1;
+    precise float f2 = (u1 - (f1 - wf)) + (u2 - wf);
+
+    r0 = t0;
+    r1 = f1;
+    r2 = f2;
+}
+
+void tf_add(inout float r0, inout float r1, inout float r2,
+            float b0, float b1, float b2) {
+    tf_accum_f(r0, r1, r2, b0);
+    tf_accum_f(r0, r1, r2, b1);
+    tf_accum_f(r0, r1, r2, b2);
+}
+
+bool cmp_f32(float x) {
+    if (pc.op_code == 0u) return x >  pc.threshold;
+    if (pc.op_code == 1u) return x >= pc.threshold;
+    if (pc.op_code == 2u) return x <  pc.threshold;
+    if (pc.op_code == 3u) return x <= pc.threshold;
+    return x == pc.threshold;
+}
+
+#define ACC_VEC4(v) do { \
+    if (cmp_f32((v).x)) { df_add_f(acc_hi, acc_lo, (v).x); acc_cnt += 1u; } \
+    if (cmp_f32((v).y)) { df_add_f(acc_hi, acc_lo, (v).y); acc_cnt += 1u; } \
+    if (cmp_f32((v).z)) { df_add_f(acc_hi, acc_lo, (v).z); acc_cnt += 1u; } \
+    if (cmp_f32((v).w)) { df_add_f(acc_hi, acc_lo, (v).w); acc_cnt += 1u; } \
+} while (false)
+
+void main() {
+    uint gid    = gl_GlobalInvocationID.x;
+    uint lid    = gl_LocalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+    uint num_vec4 = pc.num_elements >> 2u;
+    uint stride4  = stride * 4u;
+
+    float acc_hi = 0.0;
+    float acc_lo = 0.0;
+    uint acc_cnt = 0u;
+
+    uint i = gid;
+    for (; i + stride * 3u < num_vec4; i += stride4) {
+        vec4 v0 = vals[i];
+        vec4 v1 = vals[i + stride];
+        vec4 v2 = vals[i + stride * 2u];
+        vec4 v3 = vals[i + stride * 3u];
+        ACC_VEC4(v0);
+        ACC_VEC4(v1);
+        ACC_VEC4(v2);
+        ACC_VEC4(v3);
+    }
+    for (; i < num_vec4; i += stride) {
+        vec4 v = vals[i];
+        ACC_VEC4(v);
+    }
+
+    if (gid == 0u) {
+        uint rem = pc.num_elements & 3u;
+        if (rem > 0u) {
+            vec4 v = vals[num_vec4];
+            if (rem >= 1u && cmp_f32(v.x)) { df_add_f(acc_hi, acc_lo, v.x); acc_cnt += 1u; }
+            if (rem >= 2u && cmp_f32(v.y)) { df_add_f(acc_hi, acc_lo, v.y); acc_cnt += 1u; }
+            if (rem >= 3u && cmp_f32(v.z)) { df_add_f(acc_hi, acc_lo, v.z); acc_cnt += 1u; }
+        }
+    }
+
+    s_hi[lid]  = acc_hi;
+    s_mid[lid] = acc_lo;
+    s_lo[lid]  = 0.0;
+    s_cnt[lid] = acc_cnt;
+    barrier();
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        if (lid < offset) {
+            float r0 = s_hi[lid];
+            float r1 = s_mid[lid];
+            float r2 = s_lo[lid];
+            tf_add(r0, r1, r2, s_hi[lid + offset], s_mid[lid + offset], s_lo[lid + offset]);
+            s_hi[lid]  = r0;
+            s_mid[lid] = r1;
+            s_lo[lid]  = r2;
+            s_cnt[lid] += s_cnt[lid + offset];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        out_sums[gl_WorkGroupID.x]   = vec4(s_hi[0], s_mid[0], s_lo[0], 0.0);
+        out_counts[gl_WorkGroupID.x] = s_cnt[0];
+    }
+}

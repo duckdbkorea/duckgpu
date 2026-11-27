@@ -1,0 +1,94 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputKeys {
+    uint keys_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer InputVals {
+    uint vals_u32[];
+};
+
+layout(std430, binding = 2) readonly buffer WgOff {
+    uint wg_off[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutPairs {
+    uvec4 out_pairs[]; // (key_lo, key_hi, val_f64_lo, val_f64_hi)
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_elements;
+    uint elems_per_wg;
+    uint key_mode; // 0: UINT32, 1: INT32, 2: INT64
+    uint val_mode; // 0: FLOAT32, 1: FLOAT64
+} pc;
+
+shared uint s_bin_off[64];
+
+const uint64_t SM_C1 = (uint64_t(0xbf58476du) << 32) | uint64_t(0x1ce4e5b9u);
+const uint64_t SM_C2 = (uint64_t(0x94d049bbu) << 32) | uint64_t(0x133111ebu);
+
+uint64_t hash_u64(uint64_t x) {
+    x ^= x >> 30;
+    x *= SM_C1;
+    x ^= x >> 27;
+    x *= SM_C2;
+    x ^= x >> 31;
+    return x;
+}
+
+uint64_t read_key64(uint idx) {
+    if (pc.key_mode == 0u) return uint64_t(keys_u32[idx]);
+    if (pc.key_mode == 1u) return uint64_t(int64_t(int(keys_u32[idx])));
+    return (uint64_t(keys_u32[idx * 2u + 1u]) << 32) | uint64_t(keys_u32[idx * 2u]);
+}
+
+uint64_t f32_to_f64_bits(uint bits) {
+    uint sign = bits >> 31u;
+    uint exp  = (bits >> 23u) & 0xFFu;
+    uint mant = bits & 0x7FFFFFu;
+    uint64_t sign64 = uint64_t(sign) << 63;
+    if (exp == 0u) {
+        if (mant == 0u) return sign64;
+        int msb   = findMSB(mant);
+        int shift = 23 - msb;
+        uint norm_mant = (mant << uint(shift)) & 0x7FFFFFu;
+        uint exp64     = uint(897 - shift);
+        return sign64 | (uint64_t(exp64) << 52) | (uint64_t(norm_mant) << 29);
+    }
+    if (exp == 0xFFu) {
+        return sign64 | (uint64_t(0x7FFu) << 52) | (uint64_t(mant) << 29);
+    }
+    return sign64 | (uint64_t(exp + 896u) << 52) | (uint64_t(mant) << 29);
+}
+
+uint64_t read_val_f64(uint idx) {
+    if (pc.val_mode == 0u) return f32_to_f64_bits(vals_u32[idx]);
+    return (uint64_t(vals_u32[idx * 2u + 1u]) << 32) | uint64_t(vals_u32[idx * 2u]);
+}
+
+void main() {
+    uint wg_id = gl_WorkGroupID.x;
+    uint lid   = gl_LocalInvocationID.x;
+
+    if (lid < 64u) {
+        s_bin_off[lid] = wg_off[wg_id * 64u + lid];
+    }
+    barrier();
+
+    uint start = wg_id * pc.elems_per_wg;
+    uint end   = min(start + pc.elems_per_wg, pc.num_elements);
+    for (uint i = start + lid; i < end; i += 256u) {
+        uint64_t k   = read_key64(i);
+        uint64_t v   = read_val_f64(i);
+        uint     bin = uint(hash_u64(k) & uint64_t(63u));
+        uint     dst = atomicAdd(s_bin_off[bin], 1u);
+        out_pairs[dst] = uvec4(
+            uint(k & uint64_t(0xFFFFFFFFu)), uint(k >> 32),
+            uint(v & uint64_t(0xFFFFFFFFu)), uint(v >> 32)
+        );
+    }
+}
